@@ -1,0 +1,83 @@
+{
+  "entities": {
+    "BetaAccessRecord": {
+      "title": "BetaAccessRecord",
+      "description": "Remote beta access authorization record keyed by Firebase Auth UID. Managed strictly by administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Optional Firebase Auth UID matching the document ID."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the tester currently has active beta access. Setting false revokes access remotely."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp (or epoch millis) when beta access automatically expires."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional tester email for administrative reference."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional administrative note."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Optional human-readable reason displayed when access is blocked."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "active",
+        "expiresAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed administrator marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": []
+    }
+  },
+  "firestore": {
+    "/beta_access/{userId}": {
+      "schema": {
+        "$ref": "#/entities/BetaAccessRecord"
+      },
+      "description": "Per-tester beta access permissions indexed by Firebase Auth UID."
+    },
+    "/beta_invites/{emailId}": {
+      "schema": {
+        "$ref": "#/entities/BetaAccessRecord"
+      },
+      "description": "Per-tester beta access pre-approvals indexed by lowercase verified email."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminRecord"
+      },
+      "description": "Read-only admin registry managed out-of-band via Firebase Console / Admin SDK."
+    }
+  }
+}
