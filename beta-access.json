@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "testers": {
+    "kv4391329@gmail.com": {
+      "passSha256": "61af0710d21181b1c378f9e18fc0a4ecce822013ed121b4c534b6eb93c6126c7",
+      "active": true,
+      "expiresAt": "2027-12-31T23:59:59Z",
+      "note": "Owner starter access (replace passSha256 via scripts/beta-tool.mjs)"
+    }
+  }
+}

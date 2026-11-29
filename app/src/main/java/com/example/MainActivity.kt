@@ -70,7 +70,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -85,7 +84,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
@@ -104,9 +102,6 @@ import com.example.core.auth.BetaAccessStatus
 import com.example.core.auth.BetaAccessStatusScreen
 import com.example.core.auth.BetaAccessViewModel
 import com.example.core.auth.BetaAuthScreen
-import com.example.core.auth.attemptAutoSignIn
-import com.example.core.auth.authStateFlow
-import com.example.core.auth.signOutBetaSession
 import com.example.core.designsystem.GlassCard
 import com.example.core.designsystem.LiquidLightBackground
 import com.example.core.designsystem.LocalMcTheme
@@ -131,8 +126,6 @@ import com.example.feature.profile.ProfileSettingsScreen
 import com.example.feature.projects.ProjectsScreen
 import com.example.feature.reminders.RemindersScreen
 import com.example.feature.whatif.WhatIfScreen
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import java.time.LocalDate
 
 private data class NavDestination(
@@ -276,115 +269,78 @@ private fun BetaAccessGate(
     onRegisterKeyHandler: (((KeyEvent) -> Boolean)?) -> Unit,
     playerState: com.example.data.music.MusicPlayerState
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val betaViewModel: BetaAccessViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
+                BetaAccessViewModel(BetaAccessRepository(app))
+            }
+        }
+    )
 
-    val authStateFlow = remember { Firebase.auth.authStateFlow() }
-    val currentUser by authStateFlow.collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
-    var autoSignInSettled by remember { mutableStateOf(Firebase.auth.currentUser != null) }
+    val betaStatus by betaViewModel.status.collectAsStateWithLifecycle()
+    val savedManifestUrl by betaViewModel.savedManifestUrl.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) {
-        if (Firebase.auth.currentUser == null) {
-            attemptAutoSignIn(
-                context = context,
-                credentialManager = credentialManager,
-                onAuthSuccess = { autoSignInSettled = true },
-                onUnauthenticated = { autoSignInSettled = true },
-                scope = scope
-            )
-        } else {
-            autoSignInSettled = true
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestBetaViewModel by rememberUpdatedState(betaViewModel)
+    val latestBetaStatus by rememberUpdatedState(betaStatus)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START &&
+                latestBetaStatus !is BetaAccessStatus.Unauthenticated
+            ) {
+                latestBetaViewModel.recheckNow(showLoading = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
-    val user = currentUser
-    if (user == null) {
-        LaunchedEffect(isFocusActive) {
+    LaunchedEffect(betaStatus, isFocusActive) {
+        if (betaStatus !is BetaAccessStatus.Granted) {
             onRegisterKeyHandler(null)
             if (isFocusActive) {
                 viewModel.focusManager.stopFocus(StopReason.USER_STOP)
             }
         }
-        if (!autoSignInSettled) {
-            BetaAccessStatusScreen(
-                status = BetaAccessStatus.Checking(uid = "", email = null),
-                onRetryCheck = {},
-                onSignOut = { autoSignInSettled = true }
-            )
-        } else {
-            BetaAuthScreen(
-                onAuthSuccess = { autoSignInSettled = true }
-            )
-        }
-        return
     }
 
-    key(user.uid) {
-        val betaViewModel: BetaAccessViewModel = viewModel(
-            key = "beta_access_${user.uid}",
-            factory = viewModelFactory {
-                initializer {
-                    val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
-                    BetaAccessViewModel(
-                        repository = BetaAccessRepository(app),
-                        currentUserId = user.uid,
-                        userEmail = user.email
-                    )
+    when (val status = betaStatus) {
+        is BetaAccessStatus.Unauthenticated -> {
+            BetaAuthScreen(
+                initialManifestUrl = savedManifestUrl,
+                isManifestUrlLocked = betaViewModel.isManifestUrlLocked,
+                onSignIn = { email, password, manifestUrl, onError ->
+                    betaViewModel.signIn(email, password, manifestUrl, onError)
                 }
-            }
-        )
-
-        val lifecycleOwner = LocalLifecycleOwner.current
-        val latestBetaViewModel by rememberUpdatedState(betaViewModel)
-        DisposableEffect(lifecycleOwner, user.uid) {
-            val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_START) {
-                    latestBetaViewModel.recheckNow(showLoading = false)
-                }
-            }
-            lifecycleOwner.lifecycle.addObserver(observer)
-            onDispose {
-                lifecycleOwner.lifecycle.removeObserver(observer)
-            }
-        }
-
-        val betaStatus by betaViewModel.status.collectAsStateWithLifecycle()
-
-        LaunchedEffect(betaStatus, isFocusActive) {
-            if (betaStatus !is BetaAccessStatus.Granted) {
-                onRegisterKeyHandler(null)
-                if (isFocusActive) {
-                    viewModel.focusManager.stopFocus(StopReason.USER_STOP)
-                }
-            }
-        }
-
-        if (betaStatus is BetaAccessStatus.Granted) {
-            MainCommandCenterHost(
-                viewModel = viewModel,
-                isWideScreen = isWideScreen,
-                isDeXMode = isDeXMode,
-                isAutoDeXDetected = isAutoDeXDetected,
-                isFocusActive = isFocusActive,
-                pendingDeepRoute = pendingDeepRoute,
-                onConsumeDeepRoute = onConsumeDeepRoute,
-                onRouteChanged = onRouteChanged,
-                onGraphVisibilityChanged = onGraphVisibilityChanged,
-                onRegisterKeyHandler = onRegisterKeyHandler,
-                playerState = playerState
             )
-        } else {
+        }
+
+        is BetaAccessStatus.Granted -> {
+            key(status.uid) {
+                MainCommandCenterHost(
+                    viewModel = viewModel,
+                    isWideScreen = isWideScreen,
+                    isDeXMode = isDeXMode,
+                    isAutoDeXDetected = isAutoDeXDetected,
+                    isFocusActive = isFocusActive,
+                    pendingDeepRoute = pendingDeepRoute,
+                    onConsumeDeepRoute = onConsumeDeepRoute,
+                    onRouteChanged = onRouteChanged,
+                    onGraphVisibilityChanged = onGraphVisibilityChanged,
+                    onRegisterKeyHandler = onRegisterKeyHandler,
+                    playerState = playerState
+                )
+            }
+        }
+
+        else -> {
             BetaAccessStatusScreen(
-                status = betaStatus,
+                status = status,
                 onRetryCheck = { betaViewModel.recheckNow(showLoading = true) },
-                onSignOut = {
-                    autoSignInSettled = true
-                    signOutBetaSession(
-                        credentialManager = credentialManager,
-                        scope = scope
-                    )
-                }
+                onSignOut = { betaViewModel.signOut() }
             )
         }
     }

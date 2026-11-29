@@ -61,7 +61,7 @@ jobs:
           fi
           keytool -list -v -keystore debug.keystore -storepass android | grep -E "Alias name|SHA1|SHA256"
 
-      - name: Prepare google-services.json
+      - name: Prepare optional google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
@@ -72,17 +72,13 @@ jobs:
           elif [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
             echo "Using GitHub secret GOOGLE_SERVICES_JSON_B64"
             printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '[:space:]' | base64 -d > app/google-services.json
-          fi
-          if [ ! -f app/google-services.json ]; then
-            echo "::error::Missing app/google-services.json! Push app/google-services.json to the repo or add GOOGLE_SERVICES_JSON secret in GitHub Settings."
-            exit 1
-          fi
-          if ! grep -Eq '"client_type"[[:space:]]*:[[:space:]]*3' app/google-services.json; then
-            echo "::error::app/google-services.json is missing OAuth Web Client (client_type: 3 / default_web_client_id). Download updated google-services.json from Firebase Console."
-            exit 1
+          elif [ ! -f app/google-services.json ]; then
+            echo "No app/google-services.json provided; continuing with googleServices.missing.passthrough=true"
           fi
 
       - name: Build debug APK
+        env:
+          BETA_ACCESS_URL: ${{ secrets.BETA_ACCESS_URL }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Prepare and verify named APK

@@ -1,43 +1,33 @@
 package com.example.core.auth
 
-import androidx.annotation.Keep
 import androidx.compose.runtime.Immutable
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.time.Instant
 
-@Keep
-@IgnoreExtraProperties
-data class BetaAccessRecord(
-    @DocumentId val id: String = "",
-    val uid: String = "",
-    val active: Boolean = false,
-    val expiresAt: Timestamp? = null,
-    val email: String? = null,
-    val note: String? = null,
-    val reason: String? = null,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+@Immutable
+data class BetaTesterEntry(
+    val email: String,
+    val passSha256: String,
+    val active: Boolean,
+    val expiresAtMillis: Long?,
+    val reason: String? = null
 )
 
 @Immutable
-data class BetaAccessParsedDoc(
-    val docId: String,
-    val exists: Boolean,
-    val docUid: String? = null,
-    val docEmail: String? = null,
-    val active: Boolean? = null,
-    val expiresAtMillis: Long? = null,
-    val reason: String? = null,
-    val isFromCache: Boolean = false
+data class BetaManifestSnapshot(
+    val testers: Map<String, BetaTesterEntry>,
+    val revokedEmails: Set<String> = emptySet(),
+    val fetchedAtMillis: Long = System.currentTimeMillis()
 )
 
 @Immutable
-data class BetaAccessLookupResult(
-    val uidDoc: BetaAccessParsedDoc,
-    val inviteDoc: BetaAccessParsedDoc? = null
+data class BetaLocalSession(
+    val email: String,
+    val passSha256: String,
+    val manifestUrl: String,
+    val expiresAtMillis: Long,
+    val lastVerifiedAtMillis: Long
 )
 
 sealed interface BetaAccessStatus {
@@ -55,125 +45,133 @@ sealed interface BetaAccessStatus {
     data class Error(val uid: String, val email: String?, val message: String) : BetaAccessStatus
 }
 
-fun DocumentSnapshot.toBetaAccessParsedDoc(): BetaAccessParsedDoc {
-    if (!exists()) {
-        return BetaAccessParsedDoc(
-            docId = id,
-            exists = false,
-            isFromCache = metadata.isFromCache
-        )
-    }
+fun normalizeBetaId(raw: String?): String = raw?.trim()?.lowercase().orEmpty()
 
-    val rawUid = getString("uid")?.trim()?.takeIf { it.isNotEmpty() }
-    val rawEmail = getString("email")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-    val rawActive = getBoolean("active")
-    val rawExpires = get("expiresAt")
-    val expiresAtMillis = when (rawExpires) {
-        is Timestamp -> rawExpires.toDate().time
+fun sha256Hex(input: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(input.toByteArray(Charsets.UTF_8))
+    return digest.joinToString(separator = "") { b -> "%02x".format(b) }
+}
+
+fun constantTimeHexEquals(a: String, b: String): Boolean {
+    val left = a.trim().lowercase().toByteArray(Charsets.UTF_8)
+    val right = b.trim().lowercase().toByteArray(Charsets.UTF_8)
+    if (left.isEmpty() || right.isEmpty()) return false
+    return MessageDigest.isEqual(left, right)
+}
+
+fun parseExpiresAtMillis(raw: Any?): Long? {
+    return when (raw) {
         is Number -> {
-            val v = rawExpires.toLong()
-            if (v in 1L until 10_000_000_000L) v * 1000L else v
+            val v = raw.toLong()
+            if (v <= 0L) null else if (v < 10_000_000_000L) v * 1000L else v
+        }
+        is String -> {
+            val s = raw.trim()
+            if (s.isEmpty()) return null
+            s.toLongOrNull()?.let { n ->
+                return if (n <= 0L) null else if (n < 10_000_000_000L) n * 1000L else n
+            }
+            runCatching { Instant.parse(s).toEpochMilli() }.getOrNull()
         }
         else -> null
     }
-    val rawReason = (getString("reason") ?: getString("note"))?.trim()?.takeIf { it.isNotEmpty() }
+}
 
-    return BetaAccessParsedDoc(
-        docId = id,
-        exists = true,
-        docUid = rawUid,
-        docEmail = rawEmail,
-        active = rawActive,
-        expiresAtMillis = expiresAtMillis,
-        reason = rawReason,
-        isFromCache = metadata.isFromCache
+fun parseBetaManifestJson(jsonText: String, fetchedAtMillis: Long = System.currentTimeMillis()): BetaManifestSnapshot {
+    val root = JSONObject(jsonText)
+    val testersObj = root.optJSONObject("testers") ?: JSONObject()
+    val parsedTesters = LinkedHashMap<String, BetaTesterEntry>()
+
+    val keys = testersObj.keys()
+    while (keys.hasNext()) {
+        val rawKey = keys.next()
+        val normalizedKey = normalizeBetaId(rawKey)
+        if (normalizedKey.isEmpty()) continue
+        val obj = testersObj.optJSONObject(rawKey) ?: continue
+        val passHash = obj.optString("passSha256", "").trim().lowercase()
+        val active = obj.optBoolean("active", false)
+        val expiresRaw: Any? = if (obj.isNull("expiresAt")) null else obj.opt("expiresAt")
+        val expiresAtMillis = parseExpiresAtMillis(expiresRaw)
+        val reason = obj.optString("reason", "")
+            .ifBlank { obj.optString("note", "") }
+            .trim()
+            .takeIf { it.isNotEmpty() }
+
+        parsedTesters[normalizedKey] = BetaTesterEntry(
+            email = normalizedKey,
+            passSha256 = passHash,
+            active = active,
+            expiresAtMillis = expiresAtMillis,
+            reason = reason
+        )
+    }
+
+    val revokedSet = HashSet<String>()
+    val revokedArr = root.optJSONArray("revokedEmails") ?: root.optJSONArray("revoked")
+    if (revokedArr != null) {
+        for (i in 0 until revokedArr.length()) {
+            val item = normalizeBetaId(revokedArr.optString(i))
+            if (item.isNotEmpty()) revokedSet += item
+        }
+    }
+
+    return BetaManifestSnapshot(
+        testers = parsedTesters,
+        revokedEmails = revokedSet,
+        fetchedAtMillis = fetchedAtMillis
     )
 }
 
-fun evaluateBetaAccess(
-    authUid: String,
-    email: String?,
-    parsed: BetaAccessParsedDoc,
-    nowMillis: Long = System.currentTimeMillis(),
-    inviteParsed: BetaAccessParsedDoc? = null
+fun evaluateRemoteTesterAccess(
+    email: String,
+    passSha256: String,
+    manifest: BetaManifestSnapshot,
+    nowMillis: Long = System.currentTimeMillis()
 ): BetaAccessStatus {
-    if (authUid.isBlank()) return BetaAccessStatus.Unauthenticated
-    if (parsed.exists) {
-        if (parsed.docId != authUid) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = "Идентификатор разрешения не совпадает с UID аккаунта."
-            )
-        }
-        if (!parsed.docUid.isNullOrBlank() && parsed.docUid != authUid) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = "Поле UID разрешения не совпадает с вашим аккаунтом."
-            )
-        }
-        if (parsed.active != true) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = parsed.reason
-            )
-        }
-        val expiresAt = parsed.expiresAtMillis
-        if (expiresAt == null || nowMillis >= expiresAt) {
-            return BetaAccessStatus.Expired(
-                uid = authUid,
-                email = email,
-                expiredAtMillis = expiresAt
-            )
-        }
-        return BetaAccessStatus.Granted(
-            uid = authUid,
-            email = email,
-            expiresAtMillis = expiresAt,
-            lastVerifiedAtMillis = nowMillis
+    val normalizedEmail = normalizeBetaId(email)
+    if (normalizedEmail.isEmpty()) return BetaAccessStatus.Unauthenticated
+
+    if (normalizedEmail in manifest.revokedEmails) {
+        return BetaAccessStatus.Blocked(
+            uid = normalizedEmail,
+            email = normalizedEmail,
+            reason = "Доступ для этого аккаунта отозван администратором."
         )
     }
 
-    if (inviteParsed != null && inviteParsed.exists) {
-        val normalizedEmail = email?.trim()?.lowercase()?.takeIf { it.contains("@") }
-        if (normalizedEmail == null || inviteParsed.docId != normalizedEmail) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = "Приглашение не совпадает с почтой текущего аккаунта."
-            )
-        }
-        if (!inviteParsed.docEmail.isNullOrBlank() && inviteParsed.docEmail != normalizedEmail) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = "Email в приглашении не совпадает с вашим аккаунтом."
-            )
-        }
-        if (inviteParsed.active != true) {
-            return BetaAccessStatus.Blocked(
-                uid = authUid,
-                email = email,
-                reason = inviteParsed.reason
-            )
-        }
-        val expiresAt = inviteParsed.expiresAtMillis
-        if (expiresAt == null || nowMillis >= expiresAt) {
-            return BetaAccessStatus.Expired(
-                uid = authUid,
-                email = email,
-                expiredAtMillis = expiresAt
-            )
-        }
-        return BetaAccessStatus.Granted(
-            uid = authUid,
-            email = email,
-            expiresAtMillis = expiresAt,
-            lastVerifiedAtMillis = nowMillis
+    val entry = manifest.testers[normalizedEmail]
+        ?: return BetaAccessStatus.NoAccess(uid = normalizedEmail, email = normalizedEmail)
+
+    if (entry.passSha256.isBlank() || !constantTimeHexEquals(passSha256, entry.passSha256)) {
+        return BetaAccessStatus.Blocked(
+            uid = normalizedEmail,
+            email = normalizedEmail,
+            reason = "Неверный пароль или ключ доступа."
         )
     }
 
-    return BetaAccessStatus.NoAccess(uid = authUid, email = email)
+    if (!entry.active) {
+        return BetaAccessStatus.Blocked(
+            uid = normalizedEmail,
+            email = normalizedEmail,
+            reason = entry.reason ?: "Доступ отключён администратором (active = false)."
+        )
+    }
+
+    val expiresAt = entry.expiresAtMillis
+    if (expiresAt == null || nowMillis >= expiresAt) {
+        return BetaAccessStatus.Expired(
+            uid = normalizedEmail,
+            email = normalizedEmail,
+            expiredAtMillis = expiresAt
+        )
+    }
+
+    return BetaAccessStatus.Granted(
+        uid = normalizedEmail,
+        email = normalizedEmail,
+        expiresAtMillis = expiresAt,
+        lastVerifiedAtMillis = nowMillis
+    )
 }

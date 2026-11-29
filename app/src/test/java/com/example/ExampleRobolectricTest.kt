@@ -467,177 +467,128 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun evaluateBetaAccessEnforcesUidActiveAndExpiry() {
-        val now = 1_750_000_000_000L
-        val uid = "tester_uid_123"
-        val email = "tester@example.com"
+    fun parseBetaManifestAndEvaluateRemoteAccessEnforcesCredentialsActiveAndExpiry() {
+        val now = 1_750_000_000_000L // 2025-06-15T10:13:20Z
+        val validPass = "MainCharBeta2026"
+        val validHash = com.example.core.auth.sha256Hex(validPass)
+        val wrongHash = com.example.core.auth.sha256Hex("WrongPassword")
 
-        val granted = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = uid,
-                active = true,
-                expiresAtMillis = now + 3_600_000L
-            ),
+        assertTrue(com.example.core.auth.constantTimeHexEquals(validHash, validHash.uppercase()))
+        assertEquals(false, com.example.core.auth.constantTimeHexEquals(validHash, wrongHash))
+
+        val isoFuture = "2027-12-31T23:59:59Z"
+        val isoPast = "2024-01-01T00:00:00Z"
+        assertEquals(1_704_067_200_000L, com.example.core.auth.parseExpiresAtMillis(isoPast))
+        assertEquals(1_750_000_000_000L, com.example.core.auth.parseExpiresAtMillis(1_750_000_000L))
+        assertEquals(1_750_000_000_000L, com.example.core.auth.parseExpiresAtMillis(1_750_000_000_000L))
+
+        val json = """
+            {
+              "schemaVersion": 1,
+              "revokedEmails": ["Banned@Example.com"],
+              "testers": {
+                "Tester@Example.com": {
+                  "passSha256": "$validHash",
+                  "active": true,
+                  "expiresAt": "$isoFuture"
+                },
+                "disabled@example.com": {
+                  "passSha256": "$validHash",
+                  "active": false,
+                  "expiresAt": "$isoFuture",
+                  "reason": "Доступ отозван"
+                },
+                "expired@example.com": {
+                  "passSha256": "$validHash",
+                  "active": true,
+                  "expiresAt": "$isoPast"
+                },
+                "missingexpiry@example.com": {
+                  "passSha256": "$validHash",
+                  "active": true
+                },
+                "banned@example.com": {
+                  "passSha256": "$validHash",
+                  "active": true,
+                  "expiresAt": "$isoFuture"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val manifest = com.example.core.auth.parseBetaManifestJson(json, fetchedAtMillis = now)
+
+        val granted = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "  tester@EXAMPLE.com ",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
         assertTrue(granted is com.example.core.auth.BetaAccessStatus.Granted)
 
-        val grantedManualConsoleDoc = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = null,
-                active = true,
-                expiresAtMillis = now + 1_000L
-            ),
+        val wrongPassword = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "tester@example.com",
+            passSha256 = wrongHash,
+            manifest = manifest,
             nowMillis = now
         )
-        assertTrue(grantedManualConsoleDoc is com.example.core.auth.BetaAccessStatus.Granted)
+        assertTrue(wrongPassword is com.example.core.auth.BetaAccessStatus.Blocked)
 
-        val blockedInactive = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = uid,
-                active = false,
-                expiresAtMillis = now + 3_600_000L,
-                reason = "Доступ отозван"
-            ),
+        val disabled = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "disabled@example.com",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
-        assertTrue(blockedInactive is com.example.core.auth.BetaAccessStatus.Blocked)
-        assertEquals("Доступ отозван", (blockedInactive as com.example.core.auth.BetaAccessStatus.Blocked).reason)
+        assertTrue(disabled is com.example.core.auth.BetaAccessStatus.Blocked)
+        assertEquals("Доступ отозван", (disabled as com.example.core.auth.BetaAccessStatus.Blocked).reason)
 
-        val blockedUidMismatch = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = "another_uid",
-                active = true,
-                expiresAtMillis = now + 3_600_000L
-            ),
+        val revoked = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "banned@example.com",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
-        assertTrue(blockedUidMismatch is com.example.core.auth.BetaAccessStatus.Blocked)
+        assertTrue(revoked is com.example.core.auth.BetaAccessStatus.Blocked)
 
-        val expired = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = uid,
-                active = true,
-                expiresAtMillis = now - 1L
-            ),
+        val expired = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "expired@example.com",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
         assertTrue(expired is com.example.core.auth.BetaAccessStatus.Expired)
 
-        val expiredMissingTimestamp = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = uid,
-                active = true,
-                expiresAtMillis = null
-            ),
+        val missingExpiry = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "missingexpiry@example.com",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
-        assertTrue(expiredMissingTimestamp is com.example.core.auth.BetaAccessStatus.Expired)
+        assertTrue(missingExpiry is com.example.core.auth.BetaAccessStatus.Expired)
 
-        val noAccess = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = false
-            ),
+        val unknown = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "nobody@example.com",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
-        assertTrue(noAccess is com.example.core.auth.BetaAccessStatus.NoAccess)
+        assertTrue(unknown is com.example.core.auth.BetaAccessStatus.NoAccess)
 
-        val unauthenticated = com.example.core.auth.evaluateBetaAccess(
-            authUid = " ",
-            email = null,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                active = true,
-                expiresAtMillis = now + 1_000L
-            ),
+        val unauthenticated = com.example.core.auth.evaluateRemoteTesterAccess(
+            email = "   ",
+            passSha256 = validHash,
+            manifest = manifest,
             nowMillis = now
         )
         assertTrue(unauthenticated is com.example.core.auth.BetaAccessStatus.Unauthenticated)
-    }
 
-    @Test
-    fun evaluateBetaAccessSupportsEmailInvitesAndUidBlockOverride() {
-        val now = 1_750_000_000_000L
-        val uid = "tester_uid_999"
-        val email = "Friend@Gmail.com"
-
-        val grantedByInvite = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(docId = uid, exists = false),
-            nowMillis = now,
-            inviteParsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = "friend@gmail.com",
-                exists = true,
-                docEmail = "friend@gmail.com",
-                active = true,
-                expiresAtMillis = now + 60_000L
+        assertEquals(
+            "https://raw.githubusercontent.com/user/repo/main/beta-access.json?_ts=12345",
+            com.example.core.auth.BetaAccessRepository.withCacheBuster(
+                "https://raw.githubusercontent.com/user/repo/main/beta-access.json",
+                12345L
             )
         )
-        assertTrue(grantedByInvite is com.example.core.auth.BetaAccessStatus.Granted)
-
-        val blockedByUidOverride = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = uid,
-                exists = true,
-                docUid = uid,
-                active = false,
-                expiresAtMillis = now + 60_000L,
-                reason = "UID заблокирован"
-            ),
-            nowMillis = now,
-            inviteParsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = "friend@gmail.com",
-                exists = true,
-                active = true,
-                expiresAtMillis = now + 60_000L
-            )
-        )
-        assertTrue(blockedByUidOverride is com.example.core.auth.BetaAccessStatus.Blocked)
-        assertEquals("UID заблокирован", (blockedByUidOverride as com.example.core.auth.BetaAccessStatus.Blocked).reason)
-
-        val expiredInvite = com.example.core.auth.evaluateBetaAccess(
-            authUid = uid,
-            email = email,
-            parsed = com.example.core.auth.BetaAccessParsedDoc(docId = uid, exists = false),
-            nowMillis = now,
-            inviteParsed = com.example.core.auth.BetaAccessParsedDoc(
-                docId = "friend@gmail.com",
-                exists = true,
-                active = true,
-                expiresAtMillis = now - 10L
-            )
-        )
-        assertTrue(expiredInvite is com.example.core.auth.BetaAccessStatus.Expired)
     }
 }
